@@ -197,6 +197,10 @@ C言語型のテキスト置換プリプロセッサは採用しない。定数�
 
 ## 別添
 
+- 仕様補完 v0.6 [`lang_spec_v0.6_supplement.md`](lang_spec_v0.6_supplement.md)
+  - JSFX、Rust、Fortran、C、Goの思想と本提言の思想に、キーボード往復削減、大規模ゲーム開発、カーネル／ドライバ／スケジューラ、複雑な業務仕様、1.6TB級3次元行列演算、KVキャッシュ等を統合したもの。
+- 仕様補完 v0.5 [`lang_spec_v0.5_supplement.md`](lang_spec_v0.5_supplement.md)
+  - 形式文法、意味論、並行処理、境界形式、量子化及び `plan` を補完したもの。
 - コード例集 [`examples.md`](examples.md)
   - v0.1に含まれていたコード例を抽出し、v0.4の構文及び決定事項に合わせて整理したもの。
 - バージョン差分 [`VERSIONS.md`](VERSIONS.md)
