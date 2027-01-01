@@ -93,16 +93,16 @@ variant        = type_name , [ "(" , type , { "," , type } , ")" ] ;
 
 func_decl      = [ "inline" ] , "func" , identifier , [ type_params ] ,
                  "(" , [ params ] , ")" ,
-                 [ "->" , type ] , [ effects ] , [ "plan" , identifier ] ,
+                 [ type ] , [ effects ] , [ "plan" , identifier ] ,
                  [ "instance" , "(" , [ params ] , ")" ] ,
                  [ "local" , "(" , [ params ] , ")" ] ,
                  block ;
 
 method_decl    = "func" , identifier , [ type_params ] ,
-                 "(" , [ params ] , ")" , [ "->" , type ] ,
+                 "(" , [ params ] , ")" , [ type ] ,
                  [ effects ] , block
                | "get" , identifier , "(" , [ params ] , ")" ,
-                 "->" , type , [ effects ] , block ;
+                 type , [ effects ] , block ;
 
 params         = param , { "," , param } ;
 param          = [ "mut" | "own" | "shared" ] , identifier ,
@@ -124,8 +124,8 @@ primary_type   = type_name , [ "<" , type_arg ,
                  { "," , type_arg } , ">" ] ,
                  [ array_suffix ]
                | "func" , "(" , [ params ] , ")" ,
-                 [ "->" , type ] , [ effects ]
-               | "(" , type , { "," , type } , ")" ;
+                 [ type ] , [ effects ]
+               | "tuple" , "(" , type , { "," , type } , ")" ;
 
 array_suffix   = "[" , dim_list , "]" ;
 dim_list       = dim , { "," , dim } ;
@@ -209,13 +209,13 @@ let label = match result (
 
 ```ebnf
 closure        = "func" , "(" , [ params ] , ")" ,
-                 [ "->" , type ] , [ effects ] , block ;
+                 [ type ] , [ effects ] , block ;
 ```
 
 クロージャは名前付き関数と同じ構文を用いる。捕捉は明示的であり、捕捉変数は既定で不変借用とする。可変捕捉は `mut`、所有権移動は `own` をパラメータ位置に明示する。
 
 ```text
-let scale = func(x: f64) -> f64 ( x * factor );
+let scale = func(x: f64) f64 ( x * factor );
 let job = func(own data: own Buffer) [io] (
   send(data)
 );
@@ -328,8 +328,8 @@ let job = func(own data: own Buffer) [io] (
 ### 4.1 ジェネリクス制約
 
 ```text
-func sum<T: Numeric + Copy, N: dim>(values: T[N]) -> T ( ... );
-func repeat<const N: usize, T>(value: T) -> T[const N] ( ... );
+func sum<T: Numeric + Copy, N: dim>(values: T[N]) T ( ... );
+func repeat<const N: usize, T>(value: T) T[const N] ( ... );
 ```
 
 - 型パラメータはインターフェース制約を複数持てる。
@@ -425,10 +425,10 @@ pin data (
 
 ```text
 interface TicketBatch<T> (
-  get len(self) -> usize [rt];
-  get remaining(self) -> usize [rt];
-  func next_acquire(mut self) -> Result<Lease<T>, IoErr> [io];
-  func cancel(own self) -> () [io];
+  get len(self) usize [rt];
+  get remaining(self) usize [rt];
+  func next_acquire(mut self) Result<Lease<T>, IoErr> [io];
+  func cancel(own self) () [io];
 );
 ```
 
@@ -537,9 +537,9 @@ relaxed acquire release acq_rel seq_cst
 
 ```text
 extern "c" (
-  func c_fft_plan(n: i32) -> own rawptr<Plan>?;
-  func c_fft_destroy(p: own rawptr<Plan>) -> ();
-  func c_fft_exec(p: mut rawptr<Plan>, data: mut f64[N]) -> () [no_escape];
+  func c_fft_plan(n: i32) own rawptr<Plan>?;
+  func c_fft_destroy(p: own rawptr<Plan>) ();
+  func c_fft_exec(p: mut rawptr<Plan>, data: mut f64[N]) () [no_escape];
 );
 ```
 
@@ -632,9 +632,9 @@ prefetch        = none | t0 | t1 | nta | auto
 
 ```text
 type ValidHost = opaque (
-  func parse(input: str) -> Result<ValidHost, HostErr>;
-  get text(self) -> str [rt];
-  get is_ip(self) -> bool [rt];
+  func parse(input: str) Result<ValidHost, HostErr>;
+  get text(self) str [rt];
+  get is_ip(self) bool [rt];
 );
 ```
 
@@ -722,7 +722,30 @@ type HostErr = enum ( Empty, InvalidChar, TooLong, InvalidIp );
 - 型注釈は名前の後ろに置き、補完時に名前を先に確定できるようにする。
 - 必須の終端記号は文の `;` と区切りの `,` に限定する。
 
-### 12.3 読み戻しの削減
+### 12.3 戻り値型の矢印廃止
+
+戻り値型に `->` は用いない。`-` は上段右側、`>` はShift併用であり、指の移動幅と操作数が大きいためである。戻り値型は引数列の直後に置く。
+
+```text
+func norm(self) f64 [rt] (
+  (self.x * self.x + self.y * self.y).sqrt()
+);
+
+func open(host: ValidHost) Result<own Conn, NetErr> [io, alloc];
+func close(own self) Result<(), NetErr> [io];
+```
+
+戻り値がない場合は型を省略する。タプル戻り値は本体ブロックとの曖昧性を避けるため、`tuple(i32, f64)` と書く。
+
+```text
+func divmod(a: i64, b: i64) tuple(i64, i64) (
+  (a / b, a % b)
+);
+```
+
+これにより、戻り値型の記述に必要な追加打鍵はゼロになる。型名、`own`、`ref`、`dyn`、`tuple` のいずれかで始まるため、引数列直後の位置でもLL(1)で判別できる。
+
+### 12.4 読み戻しの削減
 
 キーボード往復だけでなく、目線の往復も削減する。
 

@@ -17,7 +17,7 @@ v0.1 から変更された主な点は次のとおりである。
 let x = 10;           // 不変束縛
 var y = 10;           // 可変束縛
 let v = Vec3(1.0, 2.0, 3.0);
-let n = new Node(1, null); // GCヒープ確保 -> ref Node
+let n = new Node(1, null); // GCヒープ確保: ref Node
 
 cond ? (
   f += 1.0;
@@ -46,14 +46,14 @@ use c "libfftw3";           // C/Fortranライブラリ
 ```text
 export pkg net (
   type Conn (
-    func submit_recv(mut self, count: usize) -> Ticket<bytes> [io];
-    func close(own self) -> Result<(), NetErr> [io];
-    get peer_addr(self) -> Addr [rt];
+    func submit_recv(mut self, count: usize) Ticket<bytes> [io];
+    func close(own self) Result<(), NetErr> [io];
+    get peer_addr(self) Addr [rt];
   );
 
-  func open(host: ValidHost) -> Result<own Conn, NetErr> [io, alloc];
-  func on_event(cb: shared ref Handler) -> () [alloc];
-  func header(pkt: Packet) -> HeaderView from pkt [rt];
+  func open(host: ValidHost) Result<own Conn, NetErr> [io, alloc];
+  func on_event(cb: shared ref Handler) () [alloc];
+  func header(pkt: Packet) HeaderView from pkt [rt];
 );
 ```
 
@@ -61,9 +61,9 @@ FFI境界の例は次のとおりである。
 
 ```text
 extern "c" (
-  func c_fft_plan(n: i32) -> own rawptr<Plan>?;
-  func c_fft_destroy(p: own rawptr<Plan>) -> ();
-  func c_fft_exec(p: mut rawptr<Plan>, data: mut f64[N]) -> () [no_escape];
+  func c_fft_plan(n: i32) own rawptr<Plan>?;
+  func c_fft_destroy(p: own rawptr<Plan>) ();
+  func c_fft_exec(p: mut rawptr<Plan>, data: mut f64[N]) () [no_escape];
 );
 ```
 
@@ -117,7 +117,7 @@ struct Vec3 (
   y: f64;
   z: f64;
 
-  func norm(self) -> f64 [rt] (
+  func norm(self) f64 [rt] (
     (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
   );
 
@@ -127,7 +127,7 @@ struct Vec3 (
     self.z *= k;
   );
 
-  get norm_sq(self) -> f64 [rt] (
+  get norm_sq(self) f64 [rt] (
     self.x * self.x + self.y * self.y + self.z * self.z
   );
 );
@@ -168,9 +168,9 @@ let rows = header.rows;
 
 ```text
 interface MatrixSource (
-  get rows(self) -> usize [rt];
-  get cols(self) -> usize [rt];
-  func prefetch<K: dim>(mut self, ranges: TileRange[K]) -> Ticket<TileView> [io];
+  get rows(self) usize [rt];
+  get cols(self) usize [rt];
+  func prefetch<K: dim>(mut self, ranges: TileRange[K]) Ticket<TileView> [io];
 );
 
 func run<S: MatrixSource>(src: mut S) (
@@ -190,7 +190,7 @@ var src: dyn MatrixSource = open_nvme_matrix(path);
 ## 9. 所有権、ビュー及びアリーナ
 
 ```text
-func header(pkt: Packet) -> HeaderView from pkt;
+func header(pkt: Packet) HeaderView from pkt;
 
 let h = header(pkt);
 let kind = h.kind;
@@ -205,7 +205,7 @@ arena work (
 ## 10. `instance` と `local`
 
 ```text
-func smooth(x: f64, alpha: f64) -> f64
+func smooth(x: f64, alpha: f64) f64
   instance(prev: f64 = 0.0)
   local(diff: f64)
 (
@@ -312,7 +312,7 @@ func gemm<M: dim, N: dim, K: dim>(
   c: mut f32[M, N],
   a: mxfp8<hf8, planar>[M, K, axis = K],
   b: mxfp8<hf8, planar>[K, N, axis = K],
-) -> Result<(), IoErr> plan gemm_plan (
+) Result<(), IoErr> plan gemm_plan (
   @numa(it % nodes) (
     var acc: tile f32[32, 64] = 0.0;
     var buf_a: scratch mxfp8<hf8, planar>[2, mr, kc];
