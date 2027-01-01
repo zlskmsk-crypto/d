@@ -197,6 +197,8 @@ C言語型のテキスト置換プリプロセッサは採用しない。定数�
 
 ## 別添
 
+- 仕様補完 v0.8 [`lang_spec_v0.8_supplement.md`](lang_spec_v0.8_supplement.md)
+  - 静的寿命ビュー、`Packet` の所有修飾、所有者付き構造体の関数境界、エフェクト多相性、確保失敗、世代ハンドル及びIPCケイパビリティの整合性修正。
 - 仕様補完 v0.7 [`lang_spec_v0.7_supplement.md`](lang_spec_v0.7_supplement.md)
   - 寿命管理、構造体メンバ参照、ヘッダ依存、コンパイル／リンク時間、GC多重化、非同期コールバック、PostTask及びIPC応答を補完したもの。
 - 仕様補完 v0.6 [`lang_spec_v0.6_supplement.md`](lang_spec_v0.6_supplement.md)
