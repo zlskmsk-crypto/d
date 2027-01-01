@@ -197,6 +197,8 @@ C言語型のテキスト置換プリプロセッサは採用しない。定数�
 
 ## 別添
 
+- 仕様補完 v0.7 [`lang_spec_v0.7_supplement.md`](lang_spec_v0.7_supplement.md)
+  - 寿命管理、構造体メンバ参照、ヘッダ依存、コンパイル／リンク時間、GC多重化、非同期コールバック、PostTask及びIPC応答を補完したもの。
 - 仕様補完 v0.6 [`lang_spec_v0.6_supplement.md`](lang_spec_v0.6_supplement.md)
   - JSFX、Rust、Fortran、C、Goの思想と本提言の思想に、キーボード往復削減、大規模ゲーム開発、カーネル／ドライバ／スケジューラ、複雑な業務仕様、1.6TB級3次元行列演算、KVキャッシュ等を統合したもの。
 - 仕様補完 v0.5 [`lang_spec_v0.5_supplement.md`](lang_spec_v0.5_supplement.md)
