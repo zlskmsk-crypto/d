@@ -1,0 +1,727 @@
+================================================================================
+プログラミング言語 ドラフト仕様書 (lang_spec_v0.3.txt)
+言語名: 未定
+更新日: 2027-01-01
+改訂内容 (v0.2 -> v0.3):
+  - 第5章を「OOP的データ参照 × 転送ファースト」へ全面刷新:
+    * 同期コピー型 read_tile を廃止 -> 非同期バッチ + ゼロコピー Lease
+      (prefetch -> acquire -> .参照 -> release) へ統一
+    * flat struct (GC参照ゼロ・整列固定・シリアライズ不要転送) を新設
+    * interface は既定完全静的 (単相化・0命令)、動的は dyn 明示 + チャンク限定
+    * get プロパティに O(1) / [rt] / 追跡禁止制約、T[N] は既定インライン配置
+    * レイアウトに aos / soa / aosoa<8|16> / planar を明示選択可能に
+  - 第12章を刷新:
+    * 保存時 Planar (format = planar_mxfp8) で転置・再パック遅延ゼロ化
+    * リース API と pipe<2> / load / wait を同一 DMA/io_uring リングに統合
+    * +64B スキュー適用先 (パネル間ストライド) と K=32 連続幅 (A=1024B, B=2048B) 明記
+    * TMM 完走時 (途中書き戻し 0) と pc 分割時 (最終 pc のみ NT ストア) を整理
+  - 全 TBD 確定:
+    * [TBD-2] bool?[N] の 11 = reserved (入口検証で弾く)
+    * [TBD-4] ch <- val の戻り型 = () (回復可能版は ch.try_send)
+================================================================================
+
+目次
+  0. 設計思想と最優先要件
+  1. 字句・構文・キーボードエルゴノミクス
+  2. モジュール・ライブラリ・境界インターフェース表 (.api)
+  3. プリプロセッサ代替 (#define / #if / #ifdef)
+  4. 型システム (プリミティブ / 量子化 / bool / NULL安全)
+  5. 構造体・interface・転送ファースト OOP 参照 (flat / dyn / lease)
+  6. メモリ管理・ポインター・所有権・寿命 (借用チェッカーなし)
+  7. 関数・スコープ修飾子 (instance / local)
+  8. 関数呼び出し効率と ABI (noalias / 自動値・参照選択 / 次元圧縮)
+  9. 条件分岐 (JSFX/EEL2式) と高速化仕様 (ブランチレス / 分岐予測 / SIMDマスク)
+ 10. 配列操作・ブロードキャスト・検証 (Parse, don't validate)
+ 11. 並行処理・実行コンテキスト (@go / @numa / @io / @realtime)
+ 12. メモリ階層・500GB級行列演算・アセンブラ生成最適化仕様
+ 13. 決定済み設計ログ (全 TBD クローズ) & 次ステップ
+
+--------------------------------------------------------------------------------
+0. 設計思想と最優先要件
+--------------------------------------------------------------------------------
+書くときは「ドット参照 (非アセンブラ表記) + JSFX/EEL2 の簡潔な構文 + Go 並みの快適さ」、
+運ぶときは「ゼロコピー・非同期バッチ・転置ゼロ」、
+走るときは「Fortran 級の数値性能 + 500GB級行列演算に最適化したアセンブラ」。
+
+  - 型システム      : Rust 級 (ADT enum, Result, Option/T?, 厳密な型, 網羅性)
+  - 抽象化・参照    : 転送ファースト OOP (flat struct / 静的 interface / lease)
+  - 並行処理        : Go 型 (async/await なし, M:N グリーンスレッド + チャネル)
+  - 標準ライブラリ  : Batteries Included (基本機能で外部crate祭りをしない)
+  - メモリ管理      : 借用チェッカーなし (再帰データ構造を自然に書ける) + 高性能GC
+  - コンパイル速度  : 最低でも Go 並み以上 (.api 境界と DAG 依存により並列・差分)
+  - 条件分岐・構文  : JSFX (EEL2) 式 + 低打鍵コスト
+  - 数値・配列性能  : 厳密型・連続配列・AoSoA/Planar・noalias・SIMD/行列演算
+  - 低レイヤ生成    : コンパイラ/アセンブラ層でキャッシュライン, TLB, NUMA,
+                      プリフェッチ, 非テンポラルストア, x86 ACE, 500GB級を自動制御
+
+--------------------------------------------------------------------------------
+1. 字句・構文・キーボードエルゴノミクス
+--------------------------------------------------------------------------------
+1.1 キー配列方針 (US PC 配列基準)
+  Shift 不要の記号を優先使用する:
+    ` - = [ ] \ ; ' , . /
+
+  頻度が高く重い記号は排除または用途を限定する:
+    - 排除: :: (Shiftx2x2), -> (メンバ参照用), 呼び出し側の & / *,
+            <<< >>>, #pragma, テキスト置換マクロ, { } ブロック混在
+    - 限定: @ (実行コンテキスト), # (定数/AST条件コンパイル),
+            ? (条件分岐専用 + 型位置T? / ?. / ??)
+
+1.2 ブロック構文 (全構文で ( ... ) に統一)
+  条件ブロック (JSFX/EEL2 式 — 詳細は第9章):
+    cond ? (
+      f += 1.0;
+      x *= 1.5;
+    ) : (
+      f = max(3.0, f);
+      x = 0.0;
+    );
+
+  実行コンテキストブロック:
+    @go (
+      worker.run();
+    );
+
+  式指向:
+    ブロック最後の式 (; なし) がブロックの評価値になる。
+
+1.3 ? 記号の衝突解消規則 (LL(1) 曖昧性ゼロ)
+  - 条件分岐 (式位置の単独 `?`) : cond ? ( ... ) : ( ... ) / cond ? a : b
+  - Null許容型 (型位置の `?`)     : T? / ref T? / bool?[N]
+  - 安全メンバ参照 (1トークン)    : obj?.field / obj?.method()
+  - Null合体演算子 (1トークン)    : a ?? b
+  - Result エラー伝播 (キーワード): try expr   (Shift 不要・条件 ? と完全分離)
+
+  例:
+    let (a, b) = try parse_same_dim(raw_a, raw_b);
+    let name = user?.profile?.name ?? "guest";
+    cond ? try parse(x) : fallback;
+
+--------------------------------------------------------------------------------
+2. モジュール・ライブラリ・境界インターフェース表 (.api)
+--------------------------------------------------------------------------------
+2.1 パッケージ構成
+  - 1ディレクトリ = 1パッケージ (Go 方式)
+  - 循環インポート禁止 (依存グラフは常に DAG)
+  - インポート区切りは . を使用
+
+  構文:
+    use std.math;               // パッケージ全体 -> math.sin(x)
+    use std.dsp (fft, smooth);  // 個別シンボル取り込み -> fft(...)
+    use .local_util;            // 同階層の相対サブパッケージ
+    use ..shared.types;         // 親階層
+    use c "libfftw3";           // C/Fortran ライブラリリンク
+
+2.2 標準ライブラリ (std.*)
+  外部依存 0 で以下を同梱する方針:
+    std.io / std.fs / std.net / std.http / std.json / std.csv / std.regex
+    std.crypto / std.sql / std.time / std.test
+    std.math / std.linalg / std.dsp / std.simd / std.mem
+
+  外部依存を使う場合:
+    単一マニフェスト + 単一ロックファイル + 最小バージョン選択 (MVS)。
+
+2.3 境界インターフェース表 (.api)
+  - パッケージ境界に .api ファイルを置く。
+  - 外部パッケージの型検査は .api のみ読む。
+    実装変更時に .api が変わらなければ依存側の再コンパイル・再型検査はゼロ。
+  - 実装と .api の完全一致をコンパイラが検証する (実装側の pub 散乱不要)。
+  - 公開 interface への適合も .api 側で検証可能 (`satisfies Conn: Closer;`)。
+
+  例 (net.api):
+    export pkg net (
+      type Conn ( // opaque 型 (内部非公開・ゼロコピー転送前提の API)
+        submit_recv(mut self, count: usize) -> Ticket<bytes> [io];
+        close(own self) -> Result<(), NetErr> [io];
+        get peer_addr(self) -> Addr [rt]; // O(1)・追跡禁止・I/O禁止
+      );
+
+      func open(host: ValidHost) -> Result<own Conn, NetErr> [io, alloc];
+      func on_event(cb: shared ref Handler) -> () [alloc];
+      func header(pkt: Packet) -> HeaderView from pkt [rt];
+    );
+
+  エフェクトタグ (境界で検証):
+    [rt]         : ヒープ確保・ロック待ち・ブロッキング I/O 禁止 (@realtime 可)
+    [io]         : I/O 待機または非同期キュー投入あり
+    [alloc]      : ヒープ確保あり
+    [no_escape]  : 引数参照を関数外へ保存・返却しない (FFI 境界でも明示必須)
+    [hot]        : ループ内動的ディスパッチ (dyn) / 暗黙確保 / 同期コピーを禁止
+
+  FFI 境界:
+    extern "c" (
+      func c_fft_plan(n: i32) -> own rawptr<Plan>?;
+      func c_fft_destroy(p: own rawptr<Plan>) -> ();
+      func c_fft_exec(p: mut rawptr<Plan>, data: mut f64[N]) -> () [no_escape];
+    );
+
+--------------------------------------------------------------------------------
+3. プリプロセッサ代替 (#define / #if / #ifdef)
+--------------------------------------------------------------------------------
+C のテキスト置換プリプロセッサは不採用。型付き定数・AST 条件分岐に置き換える。
+
+3.1 定数 #define (型付き・スコープ付きコンパイル時定数)
+  #define BUF_SIZE = 64;
+  #define PI: f64 = 3.141592653589793;
+
+3.2 関数マクロ代替
+  テキスト置換の #define F(x) は持たず、inline func + ジェネリクスを使う。
+
+3.3 条件付きコンパイル (#if / #ifdef)
+  AST レベルでコンパイル時フラグのみ評価する (未選択ブランチは型検査しない)。
+
+  #if OS == Linux && ARCH == X86_64 (
+    use std.simd.avx10;
+  ) #else (
+    use std.simd.scalar;
+  );
+
+--------------------------------------------------------------------------------
+4. 型システム (プリミティブ / 量子化 / bool / NULL安全)
+--------------------------------------------------------------------------------
+暗黙の数値型変換 (例: bf16 + f32, bf8 + hf8, i32 -> f64) は一切禁止。
+
+4.1 整数型
+  符号付き : i8  i16  i32  i64  isize
+  符号なし : u8  u16  u32  u64  usize
+
+4.2 浮動小数点スカラ型
+  f64   : IEEE 1-11-52 (64bit)
+  f32   : IEEE 1-8-23  (32bit)
+  f16   : IEEE 1-5-10  (16bit)
+  bf16  : 1-8-7        (16bit, FP32 と同指数幅)
+  bf8   : E5M2 1-5-2   (8bit, バイアス15, Inf/NaNあり, OFP8 / AVX10.2 BF8準拠)
+  hf8   : E4M3 1-4-3   (8bit, バイアス7, Infなし/NaNあり/最大448, OFP8準拠)
+  (別名: f8e5m2 = bf8, f8e4m3 = hf8)
+
+4.3 低精度パック要素・スケール型
+  f4    : E2M1 1-2-1   (4bit, 単体アドレス取得不可。配列・量子化型内専用)
+  e8m0  : 符号なし指数 8bit (2^n ブロックスケール専用)
+
+4.4 ブロック量子化配列型 (要素型・ブロック軸・スケール方式・配置を明示)
+  nvfp4[M, K, axis = K]
+    - 要素: f4 x 16個ごとに hf8 スケール 1個 + テンソル全体 f32 スケール 1個
+    - 実効: 4.5 bit/要素 (+ FP32 1個)
+    - 制約: axis 方向長 % 16 == 0 (入口で検証), スライスは 16 要素境界限定
+
+  nvfp8<Elem, Scale = block16<hf8>>[M, K, axis = K]
+    - Elem: hf8 | bf8 (明示必須)
+    - Scale: tensor<f32> | block16<hf8> | block32<e8m0> | block128x128<f32>
+
+  mxfp4[M, K, axis = K]
+    - 要素: f4 x 32個ごとに e8m0 スケール 1個 (4.25 bit/要素)
+
+  mxfp8<Elem, Layout = planar>[M, K, axis = K]
+    - Elem: hf8 | bf8 (明示必須)
+    - 要素: 32個ごとに e8m0 スケール 1個 (8.25 bit/要素)
+    - Layout:
+        planar (推奨既定): data 面 (64B 整列連続) と scales 面 (e8m0 連続) を
+                           保存時・メモリ上から分離 -> split-line/転置遅延ゼロ
+        aos              : 32B data + 1B e8m0 (33B インターリーブ, 外部互換用)
+    - 制約: axis 方向長 % 32 == 0, スライスは 32 要素境界限定
+
+  mxint8<Layout = planar>[M, K, axis = K]
+    - 要素: i8 x 32個ごとに e8m0 スケール 1個
+
+  演算規則:
+    f4 / bf8 / hf8 / nvfp* / mxfp* / mxint8 への直接 + / * は原則不可。
+    累算型 (f32 等) を明示した mma(a, b, acc) および quant / dequant / cast のみ。
+
+4.5 bool およびビット配列型
+  bool      : 論理 {false=0, true=1} (1bit 意味論), 配置 1byte (上位7bitは0固定)
+              単体アドレス取得・mut 渡し・並列書き込みが安全。
+  bit[N]    : 1bit パック配列 (64要素 = 8byte)。AVX-512/AVX10 k マスク直結。
+              単一要素への mut 参照取得は禁止 (ワード/マスク単位で更新)。
+  bool?[N]  : 2bit パック配列 (4要素 = 1byte)。
+              00=false, 01=true, 10=null, 11=reserved (入口検証で弾く)。
+
+4.6 代数的データ型とエラー
+  enum Mode ( Fast, Safe(f64) );
+  Result<T, E> : Ok(T) | Err(E)
+  Option<T>    : T? と同等表現
+
+4.7 NULL 安全 (T? と null リテラル)
+  - 素の型 T / ref T には null 代入不可。
+  - null 許容は T? / ref T? のみ (ref T? は 0 番地表現でタグ領域ゼロ)。
+  - ローカル変数 (またはスナップショット束縛) のみ制御フロー絞り込みが有効:
+      let cur = node.next; // ref Node?
+      cur != null ? (
+        total += cur.val;  // この中は ref Node として安全に参照可
+      );
+
+--------------------------------------------------------------------------------
+5. 構造体・interface・転送ファースト OOP 参照 (flat / dyn / lease)
+--------------------------------------------------------------------------------
+「書くときはドット記法 (`.` のみ、ポインタ演算・`->`・`(*p).`・vtable 手書きなし)、
+ 運ぶときはコピーゼロ・非同期バッチ・間接参照ゼロ」。
+
+従来の「同期・1件ずつ・コピー前提・動的 itable」型 OOP はデータ転送に遅延を
+持ち込むため不採用とし、以下の 5 原則で設計する。
+
+5.1 struct とコスト透明なプロパティ規則
+  struct Vec3 (
+    x: f64;
+    y: f64;
+    z: f64;
+
+    func norm(self) -> f64 [rt] (
+      (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    );
+
+    func scale(mut self, k: f64) [rt] (
+      self.x *= k;
+      self.y *= k;
+      self.z *= k;
+    );
+
+    get norm_sq(self) -> f64 [rt] ( // 許可: O(1)・レジスタ計算のみ
+      self.x * self.x + self.y * self.y + self.z * self.z
+    );
+  );
+
+  コスト透明化ルール (「`.` の裏に隠れ遅延を入れない」):
+    - 値型 (T) でも GC 参照型 (ref T) でも `obj.field` / `obj.method()` に統一。
+    - `get` プロパティは **O(1)・`[rt]`・ヒープ確保ゼロ・I/O ゼロ・
+      間接ポインタ追跡禁止** をコンパイラが強制する。
+      重い処理や I/O・コピーが伴う操作は必ず通常のメソッド呼び出しにする。
+    - 配列 `T[N]` はデフォルトで **連続インライン配置 (ポインタなし)**。
+      ポインタチェイス配列は `ref Node[N]` と明示したときのみ許可する。
+
+5.2 flat struct (シリアライズ・コピーゼロの転送契約)
+  NVMe (`O_DIRECT`)・NUMA・NIC (RDMA)・共有メモリへそのまま流す構造体に付ける。
+
+  flat struct TileHeader (
+    rows: u32;
+    cols: u32;
+    flags: u32;
+    reserved: u32;       // 整列パディングを明示 (隠れ隙間ゼロ)
+    data_offset: u64;
+    scale_offset: u64;
+  );
+
+  コンパイラが静的保証する契約:
+    - フィールドは値型・固定長配列・他の `flat struct` のみ (`ref` / 動的長禁止)。
+    - 全フィールドのオフセットと総サイズが決定論的 (暗黙パディング時は警告/エラー、
+      必要に応じて `align(line)` / `align(page)` / `endian = little` 指定可)。
+    - 入口検証 (`try parse_flat_view(raw_buf)`) を通れば、コピー 0 バイトで
+      `hdr.rows` / `hdr.data_offset` の OOP 的ドット参照のまま直接読み書き可能。
+
+5.3 interface (既定は完全静的、動的は `dyn` 明示 + チャンク境界限定)
+  interface MatrixSource (
+    get rows(self) -> usize [rt];
+    get cols(self) -> usize [rt];
+    // 同期コピー read_tile は不採用。非同期バッチ + ゼロコピーリースのみ。
+    func prefetch(mut self, ranges: TileRange[K]) -> Ticket<TileView> [io];
+  );
+
+  - 適合は Go 型の構造的インターフェース (明示 `implements` 不要)。
+  - **既定 = 完全静的ディスパッチ (単相化・仮想呼び出し 0 命令)**:
+      func run<S: MatrixSource>(src: mut S) ( ... );
+  - **動的ディスパッチ = `dyn` 明示必須**:
+      let src: dyn MatrixSource = open_nvme_matrix(path);
+    裏側は `(data, itable)` fat pointer。
+    制約: `[hot]` / `[rt]` ループ内での `dyn` 呼び出しはコンパイルエラー (または
+    厳格警告)。動的切替は **数MB〜数千タイル単位のチャンク境界につき 1回**
+    (Chunked Dispatch) に押し上げ、バッチ内部は型確定の連続処理で回す。
+
+5.4 非同期ゼロコピー・リース (Lease) パターン
+  DMA / `io_uring` / RDMA / 共有リングが埋めたメモリそのものに型付きビューを
+  かぶせて `.` 参照し、使い終わったら返却して次転送へ即時再利用する。
+
+  // 1) 複数タイルを一括非同期投入 (コピー 0・即リターン・キュー飽和)
+  let ticket = src.prefetch(batch_ranges);
+
+  // 2) 完了領域をゼロコピー借用 (memcpy 0・GC確保 0)
+  let view = ticket.acquire(); // Lease<TileView>
+  defer view.release();        // 返却忘れはコンパイルエラー (局所線形チェック)
+
+  // 3) 計算側は OOP 的ドット参照のみ (アセンブラ表記ゼロ)
+  //    例: view.data (64B整列), view.scales (e8m0連続)
+  acc .= mma(view, b_view, acc);
+
+  // スコープ脱出 (defer) でリングバッファの空きスロットへ即時返却
+
+  安全性規則 (借用チェッカーなし・局所チェックのみ):
+    - `Lease<T>` は `own` と同様に単一所有扱い。`release()` 済み変数への
+      再アクセス・`ref` 構造体への格納・`release()` 漏れを 1 関数内で検出。
+    - `ticket.acquire()` 完了前に元バッファを上書きする操作は静的禁止。
+
+5.5 データ転送に合わせたレイアウト選択 (aos / soa / aosoa / planar)
+  「AoS で運んで計算直前に SoA へ転置」すると転置自体が遅延になるため、
+  データのアクセスパターンに応じて最初から配置を選べるようにする:
+
+    layout = aos       : 1オブジェクト全フィールドをまとめて転送・更新するとき
+    layout = soa       : 特定フィールドだけ全要素で演算するとき
+    layout = aosoa<8>  : 複数フィールド同時アクセス × SIMD 幅 8/16 の両取り
+    layout = planar    : 量子化配列のデータ面(64B整列)と scale 面を保存時から分離
+
+  どのレイアウトでも、ユーザーコードの見た目は `particles[i].pos.x` や
+  `view.data` / `view.scales` のまま不変。
+
+--------------------------------------------------------------------------------
+6. メモリ管理・ポインター・所有権・寿命 (借用チェッカーなし)
+--------------------------------------------------------------------------------
+全関数間ライフタイム推論 ('a ソルバー) は不採用。1関数内の局所チェックで安全化。
+
+6.1 ポインターの3分類
+  (1) ref T / ref T? : GC管理参照 (再帰・共有の99%)。ポインタ演算・任意キャスト不可。
+  (2) T / mut T / T[N] : 一時借用・連続ビュー。noalias・SIMD最適化対象。
+  (3) rawptr<T>      : unsafe ( ... ) 内限定の生ポインタ (FFI / MMIO / アリーナ)。
+                       pointer-free 大型配列は非移動ヒープ配置のため pin は 0 命令。
+
+6.2 所有権と寿命の3モデル
+  ref T  : GC 所有 (共有可)。到達可能な間生きる。
+  own T  : 単一所有 (ムーブのみ)。OS資源・非GCバッファ・500GB配列・FFI資源・Lease。
+           - 引数へ own 渡し / chan 送信後は元変数へのアクセスをコンパイルエラー。
+           - 禁止: own T を GC 管理の ref 構造体に入れることは禁止。
+           - チャネル破棄規則: 閉じられた/破棄されたチャネルのバッファに残留した
+             own T は、チャネルの close/drop 時に FIFO 順で自動解放される。
+  borrow / mut (既定引数): 呼び出し中のみ借用。escape 禁止。
+           - 例外 (1ホップ限定ビュー返却):
+               func header(pkt: Packet) -> HeaderView from pkt;
+               返却されたビューをさらに構造体へ詰めて持ち回ることは禁止。
+
+  レキシカル寿命アリーナ:
+    arena work (
+      let buf: f64[const 256] in work;
+      dsp.compute(mut buf, a, b);
+    );
+
+--------------------------------------------------------------------------------
+7. 関数・スコープ修飾子 (instance / local)
+--------------------------------------------------------------------------------
+func smooth(x: f64, alpha: f64) -> f64
+  instance(prev: f64 = 0.0)
+  local(diff: f64)
+(
+  diff = x - prev;
+  prev += diff * alpha;
+  prev
+);
+
+7.1 local(...)
+  関数内の一時変数宣言。暗黙のグローバル汚染を完全に防止。
+
+7.2 instance(...) と並行性・寿命・再帰規則
+  - 既定の instance スロットは (タスクID, 呼び出し箇所) ごとに独立。
+  - 偽共有防止のため、コンパイラが instance スロット配列を自動で line パディング。
+  - 短命 @go タスク終了時に当該タスクの instance 領域を自動回収。
+  - 同一タスク内で同一呼び出し箇所が再帰する場合の状態上書きはコンパイルエラー。
+  - タスク間共有のみ `shared instance(...)` と明示し、`Atomic<T>` / `Mutex<T>` 必須。
+    (※ `shared` は「同期付きタスク間共有」専用。ローカル高速バッファは `scratch`。)
+
+--------------------------------------------------------------------------------
+8. 関数呼び出し効率と ABI (noalias / 自動値・参照選択 / 次元圧縮)
+--------------------------------------------------------------------------------
+8.1 シンボリック長 N による fat pointer 圧縮
+  func compute<N: dim>(out: mut f64[N], a: f64[N], b: f64[N])
+    通常スライスABI : (ptr, len) x 3 = 6 レジスタ
+    本言語ABI       : (out.ptr, a.ptr, b.ptr, N) = 4 レジスタ
+    定数長 const 64 : (out.ptr, a.ptr, b.ptr) = 3 レジスタ
+  ストライド付き配列は別型 f64[N:stride] とし、連続配列の stride 転送コストゼロ。
+
+8.2 呼び出し側 mut 明示
+  compute(mut out, a, b);
+
+8.3 不変引数の自動 ABI 選択
+  - 2ワード (16B) 以下 -> レジスタ値渡し
+  - 2ワード超の大型構造体 -> 暗黙 const ポインタ渡し (memcpy ゼロ)
+  - 大きな戻り値 -> sret / RVO で戻りコピーゼロ
+
+8.4 借用チェッカーなしでの Fortran 級 noalias (3段構え)
+  契約: mut 引数は他引数とメモリ領域が重ならない (重ねる場合のみ `alias mut`)。
+    1) 同一呼び出し内の単純な同一変数重複は局所チェックでコンパイルエラー。
+    2) デバッグビルド: 動的スライス重複を自動アサートで即検出。
+    3) リリースビルド:
+       - 連続配列 (`T[N]`) かつ重複判定ペア数が閾値以下ならループ前に重複チェックを
+         挿入し高速 SIMD / 安全版へマルチバージョニング。
+       - ストライド配列 (`T[N:stride]`) は単純区間判定が偽陽性になるため、
+         静的証明できない場合は安全版へ落とす (高速化は `unsafe noalias` 明示)。
+
+8.5 GC 連携コストゼロ
+  借り渡しのみの ref T / mut T には retain/release も write barrier も不要。
+
+--------------------------------------------------------------------------------
+9. 条件分岐 (JSFX/EEL2式) と高速化仕様
+--------------------------------------------------------------------------------
+条件分岐の構文は JSFX / EEL2 式に統一する (`if` / `else` キーワードなし)。
+
+9.1 基本構文と条件型
+  cond ? (
+    stmt_a;
+  ) : (
+    stmt_b;
+  );
+
+  // else 省略
+  cond ? (
+    stmt_a;
+  );
+
+  // 三項式・左辺値三項
+  let x = a < 5 ? b : c;
+  (a < 5 ? b : c) = 8;
+
+  規則:
+    - cond の型は bool 必須 (x % 5 != 0 ? (...))。
+      bool は 0/1 固定のため、正規化命令ゼロで分岐・cmov・マスク直結。
+    - 左辺値三項は b, c が同一型 T かつ mut であること。
+    - b, c がレジスタ変数の場合、コンパイラは2本の cmov へ展開する:
+        let cond = a < 5;
+        b = select(cond, 8, b);
+        c = select(cond, c, 8);
+
+9.2 純粋な三項式の自動ブランチレス化
+  両辺が副作用なし・trapなし・軽量値型なら、ジャンプではなく条件選択命令を優先:
+    x86 : cmov / vpblend / k マスク選択
+    ARM : csel
+    GPU : selp / predicate
+
+9.3 分岐ヒント (likely / unlikely)
+  err != null unlikely ? (
+    return Err(err);
+  );
+  - unlikely 側をホットループ外のコールドセクションへ追い出し I-cache 汚染防止。
+
+9.4 強制ブランチレス式 (select)
+  let y = select(cond, expr_a, expr_b);
+  out .= select.(a > 0.0, a, a * 0.01);
+  - 両辺の副作用・除算・未検証アクセス・非純粋呼出をコンパイル時禁止。
+
+9.5 配列・SIMD 向けマスク付き分岐 (where)
+  let m: bit[N] = a > 0.0;
+  where (m) out .= a * 2.0; : out .= 0.0;
+  - ループ内ジャンプ 0 命令。k マスクレジスタ直結で 1パス SIMD 実行。
+
+9.6 match とコンパイル時分岐
+  - match: 密な整数/小 enum はジャンプテーブル、<=8腕かつ純粋軽量なら cmov、
+    大規模疎値は二分木。
+  - #if / const 条件式 / 次元 N 分岐: フロントエンドで死んだ枝を完全除去 (0命令)。
+
+--------------------------------------------------------------------------------
+10. 配列操作・ブロードキャスト・検証 (Parse, don't validate)
+--------------------------------------------------------------------------------
+10.1 次元パラメータと検証昇格
+  - f64[const 64] : コンパイル時定数サイズ
+  - f64[N]        : シンボリック長 (同一 N は一致保証)
+  - f64[:]        : 動的長 (入口で N へ昇格)
+
+  let (a, b) = try parse_same_dim(raw_a, raw_b);
+  let out = a * f + b; // ここでは境界エラー・トラップゼロ
+
+10.2 ブロードキャストと in-place 代入
+  - 暗黙ブロードキャスト: 同一要素型スカラー -> 配列のみ許可。
+  - 要素関数適用はドット構文: out .= clamp.(out, -lim, lim);
+  - in-place 代入: out .= a * f + b; (1パス融合 SIMD、ヒープ確保 0)
+
+--------------------------------------------------------------------------------
+11. 並行処理・実行コンテキスト (@go / @numa / @io / @realtime)
+--------------------------------------------------------------------------------
+async/await (関数カラーリング) は一切持たない。構文は ( ... ) に統一。
+
+11.1 @ 属性
+  @go ( ... )          // M:N グリーンスレッド
+  @numa(k) ( ... )     // NUMA ノード k 固定・ローカル確保優先 (移動禁止)
+  @io ( ... )          // ブロッキング I/O 待機専用
+  @realtime ( ... )    // ヒープ確保/Mutex/GC停止をコンパイルエラー
+
+  境界越え可能型は sendable (値型 / own のみ合成 / shared 同期付き ref) 限定。
+
+11.2 チャネル
+  <-ch       : 式。型は T? (閉じて空なら null)。
+  ch <- val  : 式。戻り型は () (閉じたチャネルへの送信はバグとしてトラップ)。
+               回復可能な送信は ch.try_send(val) -> Result<(), ChanClosed> を使用。
+  own T 送信後は送信元変数へのアクセス不可。破棄時残留分は FIFO 順で自動解放。
+
+--------------------------------------------------------------------------------
+12. メモリ階層・500GB級行列演算・アセンブラ生成最適化仕様
+--------------------------------------------------------------------------------
+ユーザーはゼロコピーリース / ドット参照 (`view.data`, `view.scales`) と
+宣言的な `plan` を書くだけ。転送と計算のループ際データ効率・キャッシュ効率を
+極限化するアセンブラ生成はバックエンドが一手に引き受ける。
+
+12.1 統一データ転送基盤 (load/wait と Lease の統合)
+  - 抽象境界 (MatrixSource 等) の `prefetch` / `acquire` / `release` と、
+    低レベルカーネルの `pipe<2>` (`front` / `back` / `swap`)・`load`・`wait` は
+    同一の `O_DIRECT` + `io_uring` / DMA リングバッファ基盤に落ちる。
+  - どちらの記述法でも中間 `memcpy` ゼロ。`scratch` は L1/L2 パックパネルや
+    GPU SM/LDS/L2 を表し、`shared` (同期付きタスク間共有) と厳密に区別する。
+
+12.2 500GB級 GEMM の数値感と 6〜7階層タイリング (BLIS 派生)
+  例: `mxfp8<hf8, planar>` (`33/32 = 1.03125 B/elem`) で A+B ≈ 500GB 正方行列なら
+      M = N = K ≈ 492,366 (A ≈ 250GB, B ≈ 250GB, 出力 C (FP32) ≈ 970GB)。
+
+    Level 6 (NVMe)   : O_DIRECT + io_uring 非同期ストリーム (ページキャッシュ迂回)
+    Level 5 (NUMA)   : @numa 固定 + 2MB/1GB HugePage + first-touch 分割配置
+    Level 4 (L3)     : jc ループ (nc = 4096, kc = 256 -> B_panel ≈ 1.03 MB, 2重 2.06 MB)
+    Level 3 (L2)     : ic ループ (mc = 512,  kc = 256 -> A_panel ≈ 132 KB,  2重 264 KB)
+    Level 2 (L1d)    : jr/ir マイクロループ (A_micro 8.25 KB + B_micro 16.50 KB = 24.75 KB)
+                       -> 48KB L1d の約半分強に収まり、プリフェッチ余白を確保
+    Level 1 (Reg)    : x86 ACE 2x4 タイル累算 (mr = 32, nr = 64 -> 8個の TMM に
+                       32x64 f32 = 8.0 KB を 100% 常駐)
+
+  入力再利用効率:
+    素朴な 1x1 タイル (mr=16, nr=16) : 15.5 FLOP/byte
+    2x3 タイル (mr=32, nr=48, 6 TMM) : 37.2 FLOP/byte (入力トラフィック 2.40分の1)
+    2x4 タイル (mr=32, nr=64, 8 TMM) : 41.4 FLOP/byte (入力トラフィック 2.67分の1)
+    ZMM (32本) はダブルバッファ入力 2*(2+4) = 12 本で足り、余裕あり。
+
+12.3 ループ際アセンブラ生成の 7大最適化戦略
+  (1) 保存時 Planar による転置・33B 非整列コスト完全ゼロ化
+      素の MXFP8 AoS (32B data + 1B e8m0 = 33B) は 64B 境界と揃わず split-line load
+      が多発する。本言語は **`format = planar_mxfp8`** でディスク・メモリ上から
+      データ面 (64B 境界連続) とスケール面 (e8m0 連続) を分離保持するのを標準とし、
+      再パック転置遅延そのものを消す (外部 AoS 入力時のみロード時 Planar 変換)。
+      K=32 (1スケールブロック) で A側 32B + B側 64B = 96B <= 128B (1024-bit)
+      となり、Block Scale Register 1本に A/B 両面のスケールがまるごと収まる。
+
+  (2) K=32 (8外積ステップ) アンロール & ZMM/TMM 直接連携 (x86 ACE)
+      ACE の 8-bit 外積は 1回で K=4 要素を消費 (16x4 ZMM x 2本 -> 16x16 f32 TMM)。
+      K 内側ループを **8倍アンロール (K=32)** すれば、BSR 読み直しは
+      **64回の外積につき 1回** のみ。ZMM <-> TMM 直接連携でメモリ往復を排除。
+      `LDTILECFG` は @numa スコープ入口で 1回だけ発行しループ外へ追放。
+
+  (3) 階層別ソフトウェアプリフェッチ (汚染制御)
+      - 次 K ブロック (A_micro / B_micro) : `prefetcht0` (L1)
+      - 次マイクロパネル (A_panel / B_panel): `prefetcht1` (L2)
+      - 1回しか読まない 500GB ストリーム面: `prefetchnta` (L1/L2 非汚染)
+      - 読み終えたパネル (対応 CPU のみ)  : キャッシュ降格ヒント (`cldemote` 等)
+
+  (4) 非テンポラルストア (RFO 消滅で帯域半分)
+      出力 C が 970GB 級の場合、通常ストアは RFO により読み+書き = 約 1.94TB の
+      DRAM トラフィックと L3 汚染を起こす。
+        - K を TMM 上で最後まで累算できる場合: 途中書き戻し 0 回、最後だけ NT ストア。
+        - pc パネル分割で途中書き戻す場合   : 最終 pc ステップのみ NT ストア。
+      `vmovntps` (1 ZMM = 16x4B = 64B 満杯ストア) で C≈970GB 時に約 970GB 削減。
+
+  (5) キャッシュセット競合・TLB スラッシング回避
+      - 同一マイクロパネル内の K=32 連続幅は 64B 境界そのまま (A=1024B, B=2048B)。
+      - 492k 級で起きる 2のべき乗セット競合を避けるため、**次マイクロパネル
+        (M / N 方向) への行ストライドに `+64B` スキュー**を自動挿入。
+      - 500GB 配列は 2MB / 1GB HugePage + `@numa` first-touch。
+
+  (6) 端数 (テール) ループのゼロオーバーヘッド分離
+      本体メインループは M%32==0, N%64==0, K%32==0 専用 (**境界チェック・分岐 0**)。
+      端数は `pad: 0` 埋めまたは k マスク (`bit[N]`) 付きテールカーネルへ分離。
+
+  (7) NVMe ストリーミング (O_DIRECT + io_uring 非同期キュー)
+      `prefetch` / `load` で複数タイルを一括投入しキュー深度を飽和。
+      `acquire` / `wait` まで待機を遅延し、転送と計算を完全オーバーラップ。
+
+12.4 構文例 (非同期ゼロコピーリース + Planar + plan、アセンブラ表記ゼロ)
+  #if TARGET == ACE (
+    plan gemm_plan (
+      format     = planar_mxfp8; // 保存時から data(64B整列)/scale 分離 (転置0)
+      panel_skew = line;         // 次マイクロパネル間ストライドに +64B スキュー
+      a.mem      = numa.split;   // 2MB/1GB HugePage + first-touch (GC外 own)
+      b.mem      = disk.direct;  // O_DIRECT + io_uring ゼロコピーリング
+      c.write    = stream_final; // 最終書き戻しのみ NT ストア (RFOゼロ)
+      mc, kc, nc = 512, 256, 4096;
+      mr, nr     = 32, 64;       // ACE 2x4 TMM (8本フル・8KB常駐)
+      k_unroll   = 32;           // 1 MXFP8 スケールブロック = 8外積ステップ
+      pipe       = 2;            // ダブルバッファ (DMAリング共有)
+      tail       = pad_zero;     // メインループから境界チェック完全追放
+    );
+  ) #else (
+    plan gemm_plan ( ... );
+  );
+
+  // S: MatrixSource は静的単相化 (仮想呼出 0 命令)。dyn は禁止。
+  func gemm<S: MatrixSource, M: dim, N: dim, K: dim>(
+    c: mut f32[M, N],
+    a: mxfp8<hf8, planar>[M, K, axis = K],
+    b_src: mut S,
+  ) [hot] plan gemm_plan (
+    @numa(it % nodes) (
+      // tile 変数はスレッド固定スコープ限定 (入口で1回 LDTILECFG)
+      let acc: tile f32[32, 64] = 0.0; // 裏で TMM0..TMM7 に常駐
+
+      // 次の K ブロック群を非同期バッチ投入 (DMAリング直結・memcpy 0)
+      let cur_tk = b_src.prefetch(b_range(0, jt));
+
+      for kt in 0..k_tiles (
+        let nxt_tk = kt + 1 < k_tiles ? b_src.prefetch(b_range(kt + 1, jt)) : null;
+
+        // 完了領域をコピーゼロで借用し、view.data / view.scales で参照
+        let b_view = cur_tk.acquire();
+        defer b_view.release();
+
+        acc .= mma(a.tile_view(it, kt), b_view, acc);
+        cur_tk = nxt_tk;
+      );
+
+      // K を TMM 上で完走 -> 途中書き戻し 0 回・最終 1 回だけ NT ストア
+      c.store_tile(it, jt, acc);
+    );
+  );
+
+12.5 生成されるループ際アセンブラ (概念疑似コード — x86 ACE v1)
+  ※ ACE v1 の確定ニモニックはツールチェーン確定時に置換する概念表記。
+
+    ; === @numa スコープ入口 (ホットループ外) ===
+    ldtilecfg   [rsp + tilecfg_2x4_f32]        ; 8x(16x16 f32) を 1回だけ設定
+    tilezero    tmm0 .. tmm7                   ; 32x64 C_micro (8KB) ゼロ初期化
+
+    ; === 初期プリロード (Planar 分離済みデータ & スケール直ロード) ===
+    load_bsr    bsr0, [r_scale_a], [r_scale_b] ; A:32B + B:64B = 96B -> 1024b BSR
+    vmovdqa64   zmm0, [r_a + 0]                ; A_top  16x4 (k=0..3)
+    vmovdqa64   zmm1, [r_a + 64]               ; A_bot  16x4 (k=0..3)
+    vmovdqa64   zmm2, [r_b + 0]                ; B_col0 16x4 (k=0..3)
+    vmovdqa64   zmm3, [r_b + 64]               ; B_col1 16x4 (k=0..3)
+    vmovdqa64   zmm4, [r_b + 128]              ; B_col2 16x4 (k=0..3)
+    vmovdqa64   zmm5, [r_b + 192]              ; B_col3 16x4 (k=0..3)
+
+  .L_k32_main:                                 ; 境界チェック 0 / 分岐 1回のみ
+    prefetcht0  [r_a + A_PF_DIST]              ; 次 K=32 ブロック -> L1
+    prefetcht0  [r_b + B_PF_DIST]
+    prefetchnta [r_b_stream + STREAM_PF_DIST]  ; 1回読みストリーム面 -> L1/L2非汚染
+
+    ; k=0..3 の 2x4=8 外積を実行しつつ、k=4..7 を zmm6..zmm11 へ並行ロード
+    vmovdqa64   zmm6,  [r_a + 128]
+    ace_op_mx8  tmm0, zmm0, zmm2, bsr0         ; 概念命令: 16x4 outer product -> tmm
+    ace_op_mx8  tmm1, zmm0, zmm3, bsr0
+    vmovdqa64   zmm7,  [r_a + 192]
+    ace_op_mx8  tmm2, zmm0, zmm4, bsr0
+    ace_op_mx8  tmm3, zmm0, zmm5, bsr0
+    vmovdqa64   zmm8,  [r_b + 256]
+    ace_op_mx8  tmm4, zmm1, zmm2, bsr0
+    ace_op_mx8  tmm5, zmm1, zmm3, bsr0
+    vmovdqa64   zmm9,  [r_b + 320]
+    ace_op_mx8  tmm6, zmm1, zmm4, bsr0
+    ace_op_mx8  tmm7, zmm1, zmm5, bsr0
+    vmovdqa64   zmm10, [r_b + 384]
+    vmovdqa64   zmm11, [r_b + 448]
+    ; ... (k=4..31 まで計 8 ステップ = 64 外積を完全アンロール) ...
+
+    add         r_a, 1024                      ; 同一パネル内 K=32 連続幅 (32x32B)
+    add         r_b, 2048                      ; 同一パネル内 K=32 連続幅 (64x32B)
+    add         r_scale_a, 32
+    add         r_scale_b, 64
+    load_bsr    bsr0, [r_scale_a], [r_scale_b] ; 64 外積につき 1 回だけ更新
+    dec         rcx
+    jnz         .L_k32_main
+    ; ※ パネル切替時 (外側 ir/jr ループ) のみ +64B スキュー付きストライドで移動
+
+    ; === 最終書き戻しエピローグ: TMM -> ZMM -> 非テンポラルストア (RFO ゼロ) ===
+    ace_tmm_to_zmm zmm16, tmm0, row0
+    vmovntps    [r_c + 0], zmm16               ; 1 ZMM = 16x4B = 64B 満杯ストア
+    ; ... (全 32 行 x 64 列 = 8KB を 64B 満杯で書き出し) ...
+    sfence                                     ; タイル完了時のみ 1 回フェンス
+
+--------------------------------------------------------------------------------
+13. 決定済み設計ログ (全 TBD クローズ) & 次ステップ
+--------------------------------------------------------------------------------
+  [TBD-1] nvfp8 / mxfp8      : 要素型・スケール方式・Layout を型引数で明示固定
+  [TBD-2] bool?[N] の 11     : reserved (入口検証で弾く)
+  [TBD-3] 条件式の型         : bool 必須 (0/1 固定・正規化命令ゼロ)
+  [TBD-4] ch <- val          : () (閉じたらトラップ、回復可能版は ch.try_send)
+  [TBD-5] 呼び出し側 mut     : 明示 (compute(mut out, a, b))
+  [TBD-6] ブロック構文       : ( ... ) に全統一 (@go ( ... ) / @numa(...) ( ... ))
+  [TBD-7] 構造体 / interface : 転送ファースト OOP (flat / 既定静的 / dyn / lease)
+  [TBD-8] ? 記号衝突解消     : 条件 ? 専用、Result 伝播は try expr へ分離
+
+次ステップ候補:
+  1. 言語名の決定
+  2. 初期バックエンド戦略の確定 (LLVM / Cranelift / x86-64+ACE 直出力)
+  3. LL(1) 文法 (EBNF) と .api チェッカーのプロトタイプ設計
+================================================================================
